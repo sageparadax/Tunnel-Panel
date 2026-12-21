@@ -99,16 +99,18 @@ type addressChangeResponse struct {
 // handleGetAddress reports where the panel is listening and what a change would
 // be refused for.
 func (s *Server) handleGetAddress(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.addressSnapshot(r.Context()))
+	writeJSON(w, http.StatusOK, s.addressSnapshot(r))
 }
 
-func (s *Server) addressSnapshot(ctx context.Context) addressResponse {
+func (s *Server) addressSnapshot(r *http.Request) addressResponse {
+	ctx := r.Context()
+	scheme := s.requestScheme(r)
 	out := addressResponse{
 		BindHost:       s.cfg.BindHost,
 		Port:           s.cfg.BindPort,
 		WebPath:        s.cfg.WebPath,
 		BasePath:       s.cfg.BasePath(),
-		URL:            address.URL("http", s.publicHost(), s.cfg.BindPort, s.cfg.WebPath),
+		URL:            address.URL(scheme, s.publicHost(), s.cfg.BindPort, s.cfg.WebPath),
 		Sources:        s.addressSources,
 		Fallback:       s.addressFallback,
 		CanApply:       s.underSystemd,
@@ -233,13 +235,14 @@ func (s *Server) handleSetAddress(w http.ResponseWriter, r *http.Request) {
 	// the session and moving the web path does not — unless the panel is moving
 	// out from the root, whose cookies are sent everywhere below it.
 	sessionSurvives := webPath == s.cfg.WebPath || s.cfg.WebPath == ""
+	scheme := s.requestScheme(r)
 
 	response := addressChangeResponse{
-		URL:             address.URL("http", s.publicHost(), port, webPath),
-		PreviousURL:     address.URL("http", s.publicHost(), s.cfg.BindPort, s.cfg.WebPath),
+		URL:             address.URL(scheme, s.publicHost(), port, webPath),
+		PreviousURL:     address.URL(scheme, s.publicHost(), s.cfg.BindPort, s.cfg.WebPath),
 		Port:            port,
 		WebPath:         webPath,
-		HealthURL:       address.HealthURL("http", s.publicHost(), port, webPath),
+		HealthURL:       address.HealthURL(scheme, s.publicHost(), port, webPath),
 		Restarting:      s.underSystemd,
 		SessionSurvives: sessionSurvives,
 	}

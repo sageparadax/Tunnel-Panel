@@ -252,6 +252,13 @@ func (s *Server) noStore(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) requestScheme(r *http.Request) string {
+	if auth.SecureRequest(r, s.settings.StringSlice("security.trusted_proxies")) {
+		return "https"
+	}
+	return s.cfg.URLScheme()
+}
+
 // language answers each request in the language the interface is showing,
 // which it names in i18n.Header -- or, for an event stream, which cannot carry
 // headers, in the lang query parameter. A request that names neither -- curl,

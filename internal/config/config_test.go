@@ -1,10 +1,20 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"math/big"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // envFunc builds a getenv function over a map, so tests never touch the real
@@ -121,6 +131,8 @@ func TestLoadFromEnvironment(t *testing.T) {
 		EnvBindHost:     "127.0.0.1",
 		EnvBindPort:     "9000",
 		EnvWebPath:      "/secret/",
+		EnvTLSCertFile:  "/etc/gre-panel/server.crt",
+		EnvTLSKeyFile:   "/etc/gre-panel/server.key",
 		EnvSystemdDir:   "/tmp/units",
 		EnvNetworkdDir:  "/tmp/networkd",
 		EnvIPBin:        "/opt/bin/ip",
@@ -137,6 +149,8 @@ func TestLoadFromEnvironment(t *testing.T) {
 		"DBPath":       {c.DBPath, "/srv/panel/custom.db"},
 		"BindHost":     {c.BindHost, "127.0.0.1"},
 		"WebPath":      {c.WebPath, "secret"},
+		"TLSCertFile":  {c.TLSCertFile, "/etc/gre-panel/server.crt"},
+		"TLSKeyFile":   {c.TLSKeyFile, "/etc/gre-panel/server.key"},
 		"SystemdDir":   {c.SystemdDir, "/tmp/units"},
 		"NetworkdDir":  {c.NetworkdDir, "/tmp/networkd"},
 		"IPBin":        {c.IPBin, "/opt/bin/ip"},
@@ -154,6 +168,113 @@ func TestLoadFromEnvironment(t *testing.T) {
 	if !c.DevMode {
 		t.Error("DevMode = false, want true")
 	}
+}
+
+func TestTLSFlagsAndPairedConfiguration(t *testing.T) {
+	c, err := Load([]string{"--tls-cert=/tmp/server.pem", "--tls-key=/tmp/server-key.pem"},
+		envFunc(nil), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TLSCertFile != "/tmp/server.pem" || c.TLSKeyFile != "/tmp/server-key.pem" {
+		t.Fatalf("TLS paths = %q and %q", c.TLSCertFile, c.TLSKeyFile)
+	}
+	if got := c.URLScheme(); got != "https" {
+		t.Fatalf("URLScheme() = %q, want https", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "certificate without key", env: map[string]string{EnvTLSCertFile: "/tmp/server.crt"}},
+		{name: "key without certificate", env: map[string]string{EnvTLSKeyFile: "/tmp/server.key"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(nil, envFunc(tc.env), io.Discard); err == nil {
+				t.Fatal("Load succeeded with only one TLS file")
+			}
+		})
+	}
+}
+
+func TestLoadTLSCertificateAcceptsPEMPrivateKeyFormats(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		key  any
+		typ  string
+	}{
+		{name: "RSA PKCS1", key: rsaKey, typ: "RSA PRIVATE KEY"},
+		{name: "RSA PKCS8", key: rsaKey, typ: "PRIVATE KEY"},
+		{name: "EC SEC1", key: ecKey, typ: "EC PRIVATE KEY"},
+		{name: "EC PKCS8", key: ecKey, typ: "PRIVATE KEY"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			certPEM, err := testCertificatePEM(tc.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var keyDER []byte
+			switch tc.typ {
+			case "RSA PRIVATE KEY":
+				keyDER = x509.MarshalPKCS1PrivateKey(tc.key.(*rsa.PrivateKey))
+			case "EC PRIVATE KEY":
+				keyDER, err = x509.MarshalECPrivateKey(tc.key.(*ecdsa.PrivateKey))
+			default:
+				keyDER, err = x509.MarshalPKCS8PrivateKey(tc.key)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			certPath, keyPath := filepath.Join(dir, "server.crt"), filepath.Join(dir, "server.key")
+			if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: tc.typ, Bytes: keyDER}), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := &Config{TLSCertFile: certPath, TLSKeyFile: keyPath}
+			if certificate, err := cfg.LoadTLSCertificate(); err != nil || len(certificate.Certificate) != 1 {
+				t.Fatalf("LoadTLSCertificate() = (%v, %v), want a loaded certificate", certificate, err)
+			}
+		})
+	}
+}
+
+func testCertificatePEM(privateKey any) ([]byte, error) {
+	var publicKey any
+	switch key := privateKey.(type) {
+	case *rsa.PrivateKey:
+		publicKey = &key.PublicKey
+	case *ecdsa.PrivateKey:
+		publicKey = &key.PublicKey
+	default:
+		return nil, os.ErrInvalid
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, publicKey, privateKey)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
 }
 
 // TestFlagsTakePrecedenceOverEnvironment covers the rule of §5.1: every value is

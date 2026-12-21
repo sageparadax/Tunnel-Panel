@@ -2,11 +2,16 @@ package main
 
 import (
 	"bufio"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/drs/gre-panel/internal/config"
 )
@@ -146,12 +151,14 @@ func splitEnvLine(line string) (key, value string, ok bool) {
 
 // panelEnv is what the CLI needs out of the environment file.
 type panelEnv struct {
-	file    *envFile
-	DataDir string
-	DBPath  string
-	Host    string
-	Port    int
-	WebPath string
+	file        *envFile
+	DataDir     string
+	DBPath      string
+	Host        string
+	Port        int
+	WebPath     string
+	TLSCertFile string
+	TLSKeyFile  string
 	// PortSet and WebPathSet record that the file supplied these, as opposed to
 	// them being the defaults filled in below. The address resolver needs the
 	// difference: an absent value is not an instruction, and treating the
@@ -200,9 +207,69 @@ func readPanelEnv(path string) (*panelEnv, error) {
 		out.WebPath = webPath
 		out.WebPathSet = true
 	}
+	out.TLSCertFile, _ = file.Get(config.EnvTLSCertFile)
+	out.TLSKeyFile, _ = file.Get(config.EnvTLSKeyFile)
+	if (strings.TrimSpace(out.TLSCertFile) == "") != (strings.TrimSpace(out.TLSKeyFile) == "") {
+		return nil, fmt.Errorf("%s and %s must both be set in %s",
+			config.EnvTLSCertFile, config.EnvTLSKeyFile, path)
+	}
 	out.DBPath = filepath.Join(out.DataDir, config.DefaultDBFileName)
 	if v, ok := file.Get(config.EnvDBPath); ok && strings.TrimSpace(v) != "" {
 		out.DBPath = strings.TrimSpace(v)
 	}
 	return out, nil
+}
+
+func (e *panelEnv) URLScheme() string {
+	if strings.TrimSpace(e.TLSCertFile) != "" {
+		return "https"
+	}
+	return "http"
+}
+
+// localHealthClient probes the local panel without sending credentials. A
+// certificate may be issued to the public hostname rather than loopback, so
+// identity verification belongs to the browser/client, not this local liveness
+// check.
+func localHealthClient(env *panelEnv) (*http.Client, error) {
+	if env.URLScheme() != "https" {
+		return http.DefaultClient, nil
+	}
+	data, err := os.ReadFile(env.TLSCertFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading local TLS certificate for health check: %w", err)
+	}
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("the configured TLS certificate file %q has no PEM certificate", env.TLSCertFile)
+	}
+	certificate, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parsing local TLS certificate for health check: %w", err)
+	}
+	serverName := ""
+	for _, name := range certificate.DNSNames {
+		if name != "" && !strings.Contains(name, "*") {
+			serverName = name
+			break
+		}
+	}
+	if serverName == "" && len(certificate.IPAddresses) > 0 {
+		serverName = certificate.IPAddresses[0].String()
+	}
+	if serverName == "" {
+		return nil, fmt.Errorf("the configured TLS certificate %q has no DNS or IP subject alternative name", env.TLSCertFile)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(certificate)
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    roots,
+				ServerName: serverName,
+			},
+		},
+	}, nil
 }

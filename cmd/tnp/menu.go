@@ -346,7 +346,11 @@ func (a *app) restoreURL(ctx context.Context) string {
 	if err != nil {
 		return "the panel's address could not be read; open the panel and add /restore"
 	}
-	base := fmt.Sprintf("http://%s:%d", panelHost(), effective.Port)
+	env, err := readPanelEnv(a.envPath)
+	if err != nil {
+		return "the panel's address could not be read; open the panel and add /restore"
+	}
+	base := fmt.Sprintf("%s://%s:%d", env.URLScheme(), panelHost(), effective.Port)
 	if effective.WebPath != "" {
 		base += "/" + effective.WebPath
 	}

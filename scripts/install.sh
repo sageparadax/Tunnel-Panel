@@ -63,6 +63,8 @@ PASSWORD=""
 PORT=""
 WEB_PATH=""
 BIND_ADDRESS="0.0.0.0"
+TLS_CERT_FILE=""
+TLS_KEY_FILE=""
 LANGUAGE=""
 VERSION="latest"
 ARCH=""
@@ -88,6 +90,8 @@ Install the GRE tunnel panel.
   --port <int>         Port the panel listens on
   --web-path <str>     Secret URL prefix the panel is served under
   --bind <ip>          Address to bind (default 0.0.0.0)
+  --tls-cert <file>    PEM certificate chain (optional; enables HTTPS)
+  --tls-key <file>     PEM private key (PKCS#1, PKCS#8 or SEC1)
   --language <fa|en>   Initial interface language
   --version <tag>      Release to install (default: latest)
   --arch <amd64|arm64> Override architecture detection
@@ -169,6 +173,8 @@ while [[ $# -gt 0 ]]; do
     --port) require_value "$1" "${2-}"; PORT="$2"; shift 2 ;;
     --web-path) require_present "$1" "$#"; WEB_PATH="$2"; WEB_PATH_GIVEN=1; shift 2 ;;
     --bind) require_value "$1" "${2-}"; BIND_ADDRESS="$2"; shift 2 ;;
+    --tls-cert) require_value "$1" "${2-}"; TLS_CERT_FILE="$2"; shift 2 ;;
+    --tls-key) require_value "$1" "${2-}"; TLS_KEY_FILE="$2"; shift 2 ;;
     --language) require_value "$1" "${2-}"; LANGUAGE="$2"; shift 2 ;;
     --version) require_value "$1" "${2-}"; VERSION="$2"; shift 2 ;;
     --arch) require_value "$1" "${2-}"; ARCH="$2"; shift 2 ;;
@@ -319,6 +325,17 @@ validate_supplied() {
   fi
   if [[ -n "$LANGUAGE" && ! "$LANGUAGE" =~ ^[a-z]{2}(-[A-Za-z0-9]{2,8})?$ ]]; then
     fail "$EXIT_BAD_ARGUMENTS" "--language must be a language tag such as en or fa."
+  fi
+  if [[ -n "$TLS_CERT_FILE" || -n "$TLS_KEY_FILE" ]]; then
+    [[ -n "$TLS_CERT_FILE" && -n "$TLS_KEY_FILE" ]] ||
+      fail "$EXIT_BAD_ARGUMENTS" "--tls-cert and --tls-key must be supplied together."
+    [[ -r "$TLS_CERT_FILE" && -f "$TLS_CERT_FILE" ]] ||
+      fail "$EXIT_BAD_ARGUMENTS" "--tls-cert must be a readable certificate file."
+    [[ -r "$TLS_KEY_FILE" && -f "$TLS_KEY_FILE" ]] ||
+      fail "$EXIT_BAD_ARGUMENTS" "--tls-key must be a readable private key file."
+    [[ "$TLS_CERT_FILE" != *$'\n'* && "$TLS_CERT_FILE" != *$'\r'* &&
+       "$TLS_KEY_FILE" != *$'\n'* && "$TLS_KEY_FILE" != *$'\r'* ]] ||
+      fail "$EXIT_BAD_ARGUMENTS" "TLS file paths must not contain newline characters."
   fi
 }
 validate_supplied
@@ -530,6 +547,8 @@ if [[ $UPGRADE_EXISTING -eq 1 ]]; then
         GRE_PANEL_BIND_PORT) PORT="${PORT:-$value}" ;;
         GRE_PANEL_WEB_PATH) WEB_PATH="${WEB_PATH:-$value}" ;;
         GRE_PANEL_BIND_HOST) BIND_ADDRESS="$value" ;;
+        GRE_PANEL_TLS_CERT_FILE) TLS_CERT_FILE="${TLS_CERT_FILE:-$value}" ;;
+        GRE_PANEL_TLS_KEY_FILE) TLS_KEY_FILE="${TLS_KEY_FILE:-$value}" ;;
       esac
     done < <(grep -E '^GRE_PANEL_' "$ENV_PATH" || true)
   fi
@@ -597,6 +616,10 @@ else
   if [[ $REUSE_EXISTING_DATA -eq 0 ]] && port_in_use "$PORT"; then
     fail "$EXIT_PORT_IN_USE" "Port $PORT is already in use. Choose another with --port."
   fi
+fi
+
+if [[ "$MODE" == "upgrade" || $UPGRADE_EXISTING -eq 1 ]]; then
+  validate_supplied
 fi
 
 [[ -n "$LANGUAGE" ]] || LANGUAGE="en"
@@ -760,6 +783,8 @@ GRE_PANEL_BIND_HOST=$BIND_ADDRESS
 GRE_PANEL_BIND_PORT=$PORT
 GRE_PANEL_WEB_PATH=$WEB_PATH
 GRE_PANEL_LANGUAGE=$LANGUAGE
+GRE_PANEL_TLS_CERT_FILE=$TLS_CERT_FILE
+GRE_PANEL_TLS_KEY_FILE=$TLS_KEY_FILE
 ENV
   chmod 0600 "$ENV_PATH"
 }
@@ -833,6 +858,23 @@ fi
 #   gre-panel.service: Failed to load environment files: No such file or directory
 if [[ $UPGRADE_EXISTING -eq 0 || ! -f "$ENV_PATH" ]]; then
   write_env_file
+fi
+
+if [[ -n "$TLS_CERT_FILE" && -f "$ENV_PATH" ]]; then
+  # On upgrades, retain operator-managed environment entries while applying
+  # explicitly requested certificate paths.
+  tls_env_tmp="$(mktemp "${ENV_PATH}.XXXXXX")"
+  awk -v cert="$TLS_CERT_FILE" -v key="$TLS_KEY_FILE" '
+    /^GRE_PANEL_TLS_CERT_FILE=/ { print "GRE_PANEL_TLS_CERT_FILE=" cert; cert_seen=1; next }
+    /^GRE_PANEL_TLS_KEY_FILE=/ { print "GRE_PANEL_TLS_KEY_FILE=" key; key_seen=1; next }
+    { print }
+    END {
+      if (!cert_seen) print "GRE_PANEL_TLS_CERT_FILE=" cert
+      if (!key_seen) print "GRE_PANEL_TLS_KEY_FILE=" key
+    }
+  ' "$ENV_PATH" > "$tls_env_tmp"
+  chmod 0600 "$tls_env_tmp"
+  mv -f "$tls_env_tmp" "$ENV_PATH"
 fi
 
 step "Installing the systemd unit"
@@ -941,15 +983,21 @@ base_path() {
 
 
 
-HEALTH_URL="http://$HEALTH_HOST:$PORT$(base_path "$WEB_PATH")api/v1/system/health"
+PANEL_SCHEME="http"
+[[ -n "$TLS_CERT_FILE" ]] && PANEL_SCHEME="https"
+HEALTH_URL="$PANEL_SCHEME://$HEALTH_HOST:$PORT$(base_path "$WEB_PATH")api/v1/system/health"
 
 step "Waiting for the panel to answer"
 READY=0
 for _ in $(seq 1 30); do
   if [[ "$DOWNLOADER" == "curl" ]]; then
-    if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1; then READY=1; break; fi
+    curl_tls=()
+    [[ "$PANEL_SCHEME" == "https" ]] && curl_tls+=(--insecure)
+    if curl -fsS "${curl_tls[@]}" --max-time 3 "$HEALTH_URL" >/dev/null 2>&1; then READY=1; break; fi
   else
-    if wget -q --timeout=3 -O /dev/null "$HEALTH_URL" 2>/dev/null; then READY=1; break; fi
+    wget_tls=()
+    [[ "$PANEL_SCHEME" == "https" ]] && wget_tls+=(--no-check-certificate)
+    if wget -q "${wget_tls[@]}" --timeout=3 -O /dev/null "$HEALTH_URL" 2>/dev/null; then READY=1; break; fi
   fi
   sleep 1
 done
@@ -964,16 +1012,20 @@ fi
 
 if [[ $UPGRADE_EXISTING -eq 0 && $REUSE_EXISTING_DATA -eq 0 && -n "$USERNAME" ]]; then
   step "Creating the operator account"
-  SETUP_URL="http://$HEALTH_HOST:$PORT$(base_path "$WEB_PATH")api/v1/auth/setup"
+  SETUP_URL="$PANEL_SCHEME://$HEALTH_HOST:$PORT$(base_path "$WEB_PATH")api/v1/auth/setup"
   SETUP_BODY="$(printf '{"username":%s,"password":%s}' \
     "$(printf '%s' "$USERNAME" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')" \
     "$(printf '%s' "$PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')")"
 
   if [[ "$DOWNLOADER" == "curl" ]]; then
-    SETUP_STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$SETUP_URL" \
+    curl_tls=()
+    [[ "$PANEL_SCHEME" == "https" ]] && curl_tls+=(--insecure)
+    SETUP_STATUS="$(curl "${curl_tls[@]}" -s -o /dev/null -w '%{http_code}' -X POST "$SETUP_URL" \
       -H 'Content-Type: application/json' -d "$SETUP_BODY" || true)"
   else
-    SETUP_STATUS="$(wget -q -O /dev/null --server-response --method=POST \
+    wget_tls=()
+    [[ "$PANEL_SCHEME" == "https" ]] && wget_tls+=(--no-check-certificate)
+    SETUP_STATUS="$(wget "${wget_tls[@]}" -q -O /dev/null --server-response --method=POST \
       --header='Content-Type: application/json' --body-data="$SETUP_BODY" "$SETUP_URL" 2>&1 |
       awk '/HTTP\//{code=$2} END{print code}' || true)"
   fi
@@ -992,7 +1044,7 @@ if [[ "$PUBLIC_HOST" == "0.0.0.0" || "$PUBLIC_HOST" == "::" ]]; then
   PUBLIC_HOST="$(hostname -I 2>/dev/null | awk '{print $1}')"
   [[ -n "$PUBLIC_HOST" ]] || PUBLIC_HOST="127.0.0.1"
 fi
-PANEL_URL="http://$PUBLIC_HOST:$PORT$(base_path "$WEB_PATH")"
+PANEL_URL="$PANEL_SCHEME://$PUBLIC_HOST:$PORT$(base_path "$WEB_PATH")"
 INSTALLED_VERSION="$("$BINARY_PATH" --version 2>/dev/null | head -n1 | awk '{print $NF}')"
 CLI_VERSION=""
 [[ -x "$CLI_PATH" ]] && CLI_VERSION="$("$CLI_PATH" version 2>/dev/null | head -n1 | awk '{print $NF}')"
@@ -1024,10 +1076,12 @@ say ""
 case "$BIND_ADDRESS" in
   127.*|::1|localhost) ;;
   *)
-    warn "The panel is bound to $BIND_ADDRESS and serves plain HTTP."
-    warn "Passwords and session cookies will cross the network unencrypted."
-    warn "Put a TLS-terminating reverse proxy in front of it, or bind to 127.0.0.1"
-    warn "and reach it through an SSH tunnel."
+    if [[ "$PANEL_SCHEME" == "http" ]]; then
+      warn "The panel is bound to $BIND_ADDRESS and serves plain HTTP."
+      warn "Passwords and session cookies will cross the network unencrypted."
+      warn "Configure --tls-cert and --tls-key, put a TLS-terminating reverse proxy in front of it,"
+      warn "or bind to 127.0.0.1 and reach it through an SSH tunnel."
+    fi
     ;;
 esac
 

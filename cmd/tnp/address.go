@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"time"
 
 	"github.com/drs/gre-panel/internal/address"
@@ -58,6 +57,11 @@ func (a *app) setAddress(ctx context.Context, wantPort int, wantWebPath string) 
 	if err != nil {
 		return nil, err
 	}
+	healthClient, err := localHealthClient(env)
+	if err != nil {
+		return nil, err
+	}
+	defer healthClient.CloseIdleConnections()
 	database, err := a.openDB(env)
 	if err != nil {
 		return nil, err
@@ -74,8 +78,8 @@ func (a *app) setAddress(ctx context.Context, wantPort int, wantWebPath string) 
 	change := &addressChange{
 		FromPort: current.Port, FromWebPath: current.WebPath,
 		ToPort: wantPort, ToWebPath: wantWebPath,
-		PreviousURL: address.URL("http", a.publicHost(env), current.Port, current.WebPath),
-		URL:         address.URL("http", a.publicHost(env), wantPort, wantWebPath),
+		PreviousURL: address.URL(env.URLScheme(), a.publicHost(env), current.Port, current.WebPath),
+		URL:         address.URL(env.URLScheme(), a.publicHost(env), wantPort, wantWebPath),
 	}
 
 	if wantPort == current.Port && wantWebPath == current.WebPath {
@@ -126,8 +130,8 @@ func (a *app) setAddress(ctx context.Context, wantPort int, wantWebPath string) 
 	restartErr := restartService(ctx)
 	change.Restarted = restartErr == nil
 
-	healthURL := address.HealthURL("http", a.loopbackHost(env), wantPort, wantWebPath)
-	waitErr := address.WaitForHealth(ctx, http.DefaultClient, healthURL, comeBackTimeout, comeBackInterval)
+	healthURL := address.HealthURL(env.URLScheme(), a.loopbackHost(env), wantPort, wantWebPath)
+	waitErr := address.WaitForHealth(ctx, healthClient, healthURL, comeBackTimeout, comeBackInterval)
 	if restartErr == nil && waitErr == nil {
 		change.Applied = true
 		change.Detail = "The panel answered at the new address."
@@ -165,8 +169,8 @@ func (a *app) setAddress(ctx context.Context, wantPort int, wantWebPath string) 
 		return change, errRollbackFailed
 	}
 
-	oldHealth := address.HealthURL("http", a.loopbackHost(env), current.Port, current.WebPath)
-	if err := address.WaitForHealth(ctx, http.DefaultClient, oldHealth, comeBackTimeout, comeBackInterval); err != nil {
+	oldHealth := address.HealthURL(env.URLScheme(), a.loopbackHost(env), current.Port, current.WebPath)
+	if err := address.WaitForHealth(ctx, healthClient, oldHealth, comeBackTimeout, comeBackInterval); err != nil {
 		change.Detail = fmt.Sprintf("The panel did not come back at the new address (%v), and it is "+
 			"not answering at the old one either (%v). The journal says:\n%s",
 			failure, err, journalTail(ctx, 20))

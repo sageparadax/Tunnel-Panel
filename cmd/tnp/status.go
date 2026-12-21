@@ -152,11 +152,11 @@ func (a *app) status(ctx context.Context) (*statusReport, error) {
 	report.Address.ServedAtRoot = effective.WebPath == ""
 	report.Address.PortSource = string(effective.PortSource)
 	report.Address.WebPathSource = string(effective.WebPathSource)
-	report.Address.URL = address.URL("http", a.publicHost(env), effective.Port, effective.WebPath)
-	report.Address.HealthURL = address.HealthURL("http", a.loopbackHost(env), effective.Port, effective.WebPath)
+	report.Address.URL = address.URL(env.URLScheme(), a.publicHost(env), effective.Port, effective.WebPath)
+	report.Address.HealthURL = address.HealthURL(env.URLScheme(), a.loopbackHost(env), effective.Port, effective.WebPath)
 	report.Address.EnvFile.Disagrees = env.Port != effective.Port || env.WebPath != effective.WebPath
 
-	report.Health = probeHealth(ctx, report.Address.HealthURL)
+	report.Health = probeHealth(ctx, report.Address.HealthURL, env)
 
 	// The warnings are the part an operator reads first, so each one says what
 	// is wrong and what to do rather than restating a field.
@@ -202,12 +202,16 @@ func countInto(ctx context.Context, database dbHandle, into *databaseReport, war
 // there. It insists on the panel's own envelope for the same reason the
 // post-restart wait does: a 404 from the wrong web path is an answer, and it is
 // not the answer to this question.
-func probeHealth(ctx context.Context, url string) healthReport {
+func probeHealth(ctx context.Context, url string, env *panelEnv) healthReport {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
+	client, err := localHealthClient(env)
+	if err != nil {
+		return healthReport{Detail: err.Error()}
+	}
 	started := time.Now()
-	err := address.WaitForHealth(cctx, http.DefaultClient, url, 2*time.Second, 250*time.Millisecond)
+	err = address.WaitForHealth(cctx, client, url, 2*time.Second, 250*time.Millisecond)
 	out := healthReport{LatencyMs: time.Since(started).Milliseconds()}
 	if err != nil {
 		out.Detail = err.Error()

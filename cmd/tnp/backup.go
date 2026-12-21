@@ -45,7 +45,7 @@ func (a *app) backupLink(ctx context.Context) int {
 	effective, addrErr := a.currentAddress(ctx)
 	base := ""
 	if addrErr == nil {
-		base = fmt.Sprintf("http://%s:%d", hostInURL(panelHost()), effective.Port)
+		base = fmt.Sprintf("%s://%s:%d", env.URLScheme(), hostInURL(panelHost()), effective.Port)
 		if effective.WebPath != "" {
 			base += "/" + effective.WebPath
 		}

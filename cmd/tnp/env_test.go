@@ -1,6 +1,9 @@
 package main
 
 import (
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,6 +147,56 @@ func TestAnInvalidWebPathIsReportedRatherThanIgnored(t *testing.T) {
 	path := writeEnv(t, "GRE_PANEL_WEB_PATH=has/slash\n")
 	if _, err := readPanelEnv(path); err == nil {
 		t.Error("a web path the router cannot serve was accepted")
+	}
+}
+
+func TestTLSSettingsSelectHTTPSAndRequireBothFiles(t *testing.T) {
+	path := writeEnv(t, "GRE_PANEL_TLS_CERT_FILE=/etc/ssl/panel/fullchain.pem\n"+
+		"GRE_PANEL_TLS_KEY_FILE=/etc/ssl/panel/privkey.pem\n")
+	env, err := readPanelEnv(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.TLSCertFile != "/etc/ssl/panel/fullchain.pem" ||
+		env.TLSKeyFile != "/etc/ssl/panel/privkey.pem" || env.URLScheme() != "https" {
+		t.Fatalf("TLS config = cert %q, key %q, scheme %q",
+			env.TLSCertFile, env.TLSKeyFile, env.URLScheme())
+	}
+	path = writeEnv(t, "GRE_PANEL_TLS_CERT_FILE=/etc/ssl/panel/fullchain.pem\n")
+	if _, err := readPanelEnv(path); err == nil {
+		t.Fatal("an incomplete TLS configuration was accepted")
+	}
+}
+
+func TestLocalHealthClientVerifiesAgainstConfiguredCertificate(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	certPath := filepath.Join(t.TempDir(), "server.crt")
+	certPEM := pem.EncodeToMemory(&pem.Block{
+		Type: "CERTIFICATE", Bytes: server.Certificate().Raw,
+	})
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client, err := localHealthClient(&panelEnv{TLSCertFile: certPath, TLSKeyFile: "server.key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get(server.URL)
+	if err != nil {
+		t.Fatalf("local HTTPS probe failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	if client.Transport.(*http.Transport).TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("local TLS health client must verify the configured certificate")
 	}
 }
 

@@ -124,6 +124,26 @@ func TestTheAddressEndpointReportsWhereThePanelIsAndWhy(t *testing.T) {
 	}
 }
 
+func TestAddressURLsUseTheConfiguredHTTPSListener(t *testing.T) {
+	h := newHarnessWith(t, testWebPath, func(d *Deps) {
+		d.Config.TLSCertFile = "/etc/ssl/panel/fullchain.pem"
+		d.Config.TLSKeyFile = "/etc/ssl/panel/privkey.pem"
+	})
+	c, api := session(t, h)
+
+	resp, body := c.request(http.MethodGet, api+"/system/address", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /system/address = %d\nbody: %s", resp.StatusCode, body)
+	}
+	var got addressResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decoding: %v\nbody: %s", err, body)
+	}
+	if !strings.HasPrefix(got.URL, "https://") {
+		t.Fatalf("address URL = %q, want HTTPS", got.URL)
+	}
+}
+
 // The refusals, each with its own code, because the interface explains them
 // differently and an operator needs to know which of the two they hit.
 func TestMovingThePanelIsRefusedForTheRightReasons(t *testing.T) {

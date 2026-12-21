@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -106,6 +107,11 @@ func run() error {
 	// longer authoritative.
 	if cfg.PrintAddress {
 		return printAddress(cfg)
+	}
+
+	certificate, err := cfg.LoadTLSCertificate()
+	if err != nil {
+		return err
 	}
 
 	log := newLogger(cfg.LogLevel)
@@ -631,7 +637,7 @@ func run() error {
 	if hasUser, err := authService.HasUser(startupCtx); err == nil && !hasUser {
 		log.Warn("no operator account exists yet; the panel serves only setup and health "+
 			"until the first account is created",
-			"setup_url", fmt.Sprintf("http://%s%s/auth/setup", cfg.ListenAddress(), cfg.APIBasePath()))
+			"setup_url", fmt.Sprintf("%s://%s%s/auth/setup", cfg.URLScheme(), cfg.ListenAddress(), cfg.APIBasePath()))
 	}
 	warnIfExposed(cfg, log)
 	warnIfUnitsAreUnreachable(cfg, log)
@@ -647,12 +653,18 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
 	}
+	if certificate != nil {
+		httpServer.TLSConfig = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{*certificate},
+		}
+	}
 
 	serveErr := make(chan error, 1)
 	go func() {
 		log.Info("listening",
 			"address", cfg.ListenAddress(),
-			"url", fmt.Sprintf("http://%s%s", cfg.ListenAddress(), cfg.BasePath()),
+			"url", fmt.Sprintf("%s://%s%s", cfg.URLScheme(), cfg.ListenAddress(), cfg.BasePath()),
 			"web_path", cfg.WebPath,
 			"port_from", effective.PortSource,
 			"web_path_from", effective.WebPathSource,
@@ -661,8 +673,14 @@ func run() error {
 		// Serve rather than ListenAndServe: the socket was opened before any of
 		// this was built, because which port it landed on decides what the
 		// safety guard protects and what the served page says its base is.
-		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serveErr <- err
+		var serveError error
+		if certificate != nil {
+			serveError = httpServer.ServeTLS(listener, "", "")
+		} else {
+			serveError = httpServer.Serve(listener)
+		}
+		if serveError != nil && !errors.Is(serveError, http.ErrServerClosed) {
+			serveErr <- serveError
 			return
 		}
 		serveErr <- nil
@@ -775,8 +793,8 @@ func printAddress(cfg *config.Config) error {
 		"port":            effective.Port,
 		"web_path":        effective.WebPath,
 		"base_path":       basePathFor(effective.WebPath),
-		"url":             address.URL("http", host, effective.Port, effective.WebPath),
-		"health_url":      address.HealthURL("http", host, effective.Port, effective.WebPath),
+		"url":             address.URL(cfg.URLScheme(), host, effective.Port, effective.WebPath),
+		"health_url":      address.HealthURL(cfg.URLScheme(), host, effective.Port, effective.WebPath),
 		"port_source":     string(effective.PortSource),
 		"web_path_source": string(effective.WebPathSource),
 	}, "", "  ")
@@ -950,7 +968,7 @@ func warnIfUnitsAreUnreachable(cfg *config.Config, log *slog.Logger) {
 // without TLS in front of it (§18). It runs as root and configures kernel
 // networking; credentials crossing a network in the clear is not acceptable.
 func warnIfExposed(cfg *config.Config, log *slog.Logger) {
-	if cfg.IsLoopbackBind() {
+	if cfg.IsLoopbackBind() || cfg.TLSCertFile != "" {
 		return
 	}
 	log.Warn("SECURITY: the panel is bound to a non-loopback address and serves plain HTTP. "+

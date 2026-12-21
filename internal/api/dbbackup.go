@@ -102,14 +102,7 @@ func (s *Server) backupPath(token string) string {
 // absoluteURL builds a link from the request's own Host, which is the only
 // thing the panel knows about how it was reached.
 func (s *Server) absoluteURL(r *http.Request, path string) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if forwarded := r.Header.Get("X-Forwarded-Proto"); forwarded != "" {
-		scheme = forwarded
-	}
-	return scheme + "://" + r.Host + path
+	return s.requestScheme(r) + "://" + r.Host + path
 }
 
 // handleBackupRevoke ends every live link.

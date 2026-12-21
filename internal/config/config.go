@@ -8,6 +8,7 @@ package config
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -51,6 +52,8 @@ const (
 	EnvBindHost     = "GRE_PANEL_BIND_HOST"
 	EnvBindPort     = "GRE_PANEL_BIND_PORT"
 	EnvWebPath      = "GRE_PANEL_WEB_PATH"
+	EnvTLSCertFile  = "GRE_PANEL_TLS_CERT_FILE"
+	EnvTLSKeyFile   = "GRE_PANEL_TLS_KEY_FILE"
 	EnvSystemdDir   = "GRE_PANEL_SYSTEMD_DIR"
 	EnvNetworkdDir  = "GRE_PANEL_NETWORKD_DIR"
 	EnvIPBin        = "GRE_PANEL_IP_BIN"
@@ -74,6 +77,8 @@ type Config struct {
 	BindHost     string
 	BindPort     int
 	WebPath      string // normalised: no leading or trailing slash, possibly empty
+	TLSCertFile  string
+	TLSKeyFile   string
 	SystemdDir   string
 	NetworkdDir  string
 	IPBin        string
@@ -141,6 +146,30 @@ func (c *Config) BasePath() string {
 // APIBasePath returns the base path of the JSON API, e.g. "/abc123/api/v1".
 func (c *Config) APIBasePath() string { return c.PathPrefix() + "/api/v1" }
 
+// URLScheme reports the transport used by the panel's own listener.
+func (c *Config) URLScheme() string {
+	if c.TLSCertFile != "" {
+		return "https"
+	}
+	return "http"
+}
+
+// LoadTLSCertificate loads the configured certificate and private key. Go's
+// PEM parser accepts certificate chains and PKCS#1, PKCS#8, and SEC1 keys.
+func (c *Config) LoadTLSCertificate() (*tls.Certificate, error) {
+	if c.TLSCertFile == "" && c.TLSKeyFile == "" {
+		return nil, nil
+	}
+	if c.TLSCertFile == "" || c.TLSKeyFile == "" {
+		return nil, errors.New("both TLS certificate and private key files must be configured")
+	}
+	certificate, err := tls.LoadX509KeyPair(c.TLSCertFile, c.TLSKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("loading TLS certificate and private key: %w", err)
+	}
+	return &certificate, nil
+}
+
 // IsLoopbackBind reports whether the configured bind host is a loopback address.
 // Binding anywhere else without TLS in front warrants a loud warning (§18).
 func (c *Config) IsLoopbackBind() bool {
@@ -165,6 +194,8 @@ func Load(args []string, getenv func(string) string, out io.Writer) (*Config, er
 		DataDir:      envString(getenv, EnvDataDir, DefaultDataDir),
 		DBPath:       envString(getenv, EnvDBPath, ""),
 		BindHost:     envString(getenv, EnvBindHost, DefaultBindHost),
+		TLSCertFile:  envString(getenv, EnvTLSCertFile, ""),
+		TLSKeyFile:   envString(getenv, EnvTLSKeyFile, ""),
 		SystemdDir:   envString(getenv, EnvSystemdDir, DefaultSystemdDir),
 		NetworkdDir:  envString(getenv, EnvNetworkdDir, DefaultNetworkdDir),
 		IPBin:        envString(getenv, EnvIPBin, ""),
@@ -190,6 +221,8 @@ func Load(args []string, getenv func(string) string, out io.Writer) (*Config, er
 	fs.StringVar(&c.DataDir, "data-dir", c.DataDir, "directory holding the database, secret key and backups ($"+EnvDataDir+")")
 	fs.StringVar(&c.DBPath, "db-path", c.DBPath, "SQLite database file (default <data-dir>/"+DefaultDBFileName+") ($"+EnvDBPath+")")
 	fs.StringVar(&c.BindHost, "bind-host", c.BindHost, "listen address ($"+EnvBindHost+")")
+	fs.StringVar(&c.TLSCertFile, "tls-cert", c.TLSCertFile, "PEM TLS certificate chain file ($"+EnvTLSCertFile+")")
+	fs.StringVar(&c.TLSKeyFile, "tls-key", c.TLSKeyFile, "PEM TLS private key file ($"+EnvTLSKeyFile+")")
 	fs.IntVar(&port, "bind-port", port, "listen port ($"+EnvBindPort+")")
 	fs.StringVar(&rawWebPath, "web-path", rawWebPath, "secret URL path prefix the panel is served under ($"+EnvWebPath+")")
 	fs.StringVar(&c.SystemdDir, "systemd-dir", c.SystemdDir, "systemd unit output directory ($"+EnvSystemdDir+")")
@@ -282,6 +315,11 @@ func (c *Config) finalize() error {
 	}
 	if strings.TrimSpace(c.BindHost) == "" {
 		return errors.New("bind host must not be empty")
+	}
+	c.TLSCertFile = strings.TrimSpace(c.TLSCertFile)
+	c.TLSKeyFile = strings.TrimSpace(c.TLSKeyFile)
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		return errors.New("TLS requires both a certificate file and a private key file")
 	}
 
 	switch strings.ToLower(strings.TrimSpace(c.LogLevel)) {

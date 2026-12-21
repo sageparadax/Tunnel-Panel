@@ -29,7 +29,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/AirShark/Tunnel-Panel/main/scr
 
 It asks for an admin username, a password, a port and a web path — proposing a random port and
 a random web path, so accepting the defaults is the safe choice rather than the lazy one. Two
-minutes later the panel is a systemd service at `https://<host>:<port>/<web-path>/`. Everything
+minutes later the panel is a systemd service at `http://<host>:<port>/<web-path>/`, or
+`https://…` when a certificate/key pair is configured or a TLS reverse proxy is used. Everything
 lives under that prefix; anything outside it returns a bare 404 that gives no sign the panel is
 there.
 
@@ -62,6 +63,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/AirShark/Tunnel-Panel/main/scr
 | `--port <int>` | Port the panel listens on |
 | `--web-path <str>` | Secret URL prefix; `[A-Za-z0-9._~-]` only |
 | `--bind <ip>` | Address to bind (default `0.0.0.0`) |
+| `--tls-cert <file>` | PEM certificate chain; enables native HTTPS when used with `--tls-key` |
+| `--tls-key <file>` | PEM private key (PKCS#1, PKCS#8 or SEC1); must match the certificate |
 | `--language <fa\|en>` | Initial interface language |
 | `--version <tag>` | Release to install (default `latest`) |
 | `--arch <amd64\|arm64>` | Override architecture detection |
@@ -368,6 +371,35 @@ panel in a namespace where the host's interfaces do not exist, `ProtectSystem=st
 from autoloading on the first tunnel, and a capability bounding set without `CAP_NET_ADMIN`
 cannot create an interface at all.
 
+## HTTPS, certificates and integrations
+
+The panel can serve HTTPS itself or continue to sit behind a TLS-terminating reverse proxy.
+For direct HTTPS, install with a readable certificate chain and matching private key:
+
+```bash
+sudo bash scripts/install.sh --tls-cert /etc/letsencrypt/live/panel.example.com/fullchain.pem \
+  --tls-key /etc/letsencrypt/live/panel.example.com/privkey.pem
+```
+
+The certificate file may contain the leaf certificate followed by intermediate certificates.
+PEM RSA PKCS#1, PKCS#8 and EC SEC1 private keys are supported. Keep the private key readable
+only by root; the installer writes its paths to `/etc/gre-panel.env` with mode `0600`. Existing
+installations can enable or replace TLS with `--upgrade --tls-cert … --tls-key …`, or configure
+`GRE_PANEL_TLS_CERT_FILE` and `GRE_PANEL_TLS_KEY_FILE` in that environment file and restart the
+service. Supplying only one path or an invalid/mismatched pair fails explicitly at startup.
+TLS uses a minimum of TLS 1.2. Certificate renewal requires a service restart after the files
+have been replaced.
+
+The installer's post-start health/setup checks target the local panel and tolerate an untrusted
+or hostname-mismatched certificate; browsers and API clients still validate the certificate
+normally. Configure a certificate with the correct public hostname/SAN for external use.
+
+The authenticated HTTP API is also the supported integration surface; its OpenAPI 3 document is
+served at `/api/v1/` (under the configured web path). It describes the routes registered by the
+running build, including tunnel previews and settings metadata. No runtime plugin loader is
+enabled: this privileged network-management service does not execute third-party code inside
+the root process.
+
 ## Configuration
 
 Bootstrap settings come from the environment (or flags of the same name); everything else is
@@ -380,6 +412,8 @@ configured in the panel itself and stored in the database.
 | `GRE_PANEL_BIND_HOST` | `0.0.0.0` | Address to bind |
 | `GRE_PANEL_BIND_PORT` | `8787` | Port to bind |
 | `GRE_PANEL_WEB_PATH` | — | Secret URL prefix; everything is served under it |
+| `GRE_PANEL_TLS_CERT_FILE` | — | PEM certificate chain; enables HTTPS when paired with a key |
+| `GRE_PANEL_TLS_KEY_FILE` | — | Matching PEM private key (PKCS#1, PKCS#8 or SEC1) |
 | `GRE_PANEL_DEV_MODE` | `false` | Fake link manager, for running unprivileged |
 | `GRE_PANEL_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `GRE_PANEL_SYSTEMD_DIR` | `/etc/systemd/system` | Where tunnel units are written |
